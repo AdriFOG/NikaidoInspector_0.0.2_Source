@@ -1,0 +1,8 @@
+Package: com.teamnikaido.nikaidoinspector
+Name: Nikaido Inspector
+Version: 0.0.2
+Architecture: iphoneos-arm
+Description: Captura local de eventos y renderers de la barra inferior de YouTube iOS 21.29.3.
+Maintainer: Team Nikaido
+Author: Team Nikaido
+Section: Development

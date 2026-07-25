@@ -1,0 +1,4 @@
+[OK] CFBundleIdentifier: 'com.google.ios.youtube'
+[OK] CFBundleExecutable: 'YouTube'
+[OK] CFBundleShortVersionString: '21.29.3'
+[OK] Mach-O detectado: /mnt/data/YouTube (211,205,216 bytes)

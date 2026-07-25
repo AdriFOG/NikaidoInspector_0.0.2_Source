@@ -1,0 +1,97 @@
+name: Build Nikaido Inspector
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - "**.md"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    env:
+      THEOS: ${{ github.workspace }}/theos
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Theos
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install build prerequisites
+        shell: bash
+        run: |
+          set -euxo pipefail
+          brew install ldid dpkg
+          command -v ldid
+          command -v dpkg-deb
+          ldid -h >/dev/null 2>&1 || true
+
+      - name: Audit source
+        run: python3 scripts/audit_source.py
+
+      - name: Build substrate-free package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          make clean
+          make package FINALPACKAGE=1 DEBUG=0 messages=yes 2>&1 | tee build.log
+
+      - name: Locate and audit dylib
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts
+          DYLIB="$(find .theos -type f -name 'NikaidoInspector.dylib' | head -n 1)"
+          DEB="$(find packages -type f -name '*.deb' | head -n 1)"
+          test -n "$DYLIB"
+          test -n "$DEB"
+
+          file "$DYLIB" | tee artifacts/file.txt
+          otool -L "$DYLIB" | tee artifacts/linked-libraries.txt
+
+          # En una dylib, la primera ruta mostrada por `otool -L` es su
+          # LC_ID_DYLIB (identidad interna), no una biblioteca que cargue.
+          # Theos usa tradicionalmente una ruta bajo MobileSubstrate como ID
+          # incluso cuando USE_SUBSTRATE=0. Auditamos solo comandos LC_LOAD_*.
+          otool -l "$DYLIB" | awk '
+            $1 == "cmd" && ($2 == "LC_LOAD_DYLIB" || $2 == "LC_LOAD_WEAK_DYLIB" || $2 == "LC_REEXPORT_DYLIB" || $2 == "LC_LOAD_UPWARD_DYLIB") { capture=1; next }
+            capture && $1 == "name" { print $2; capture=0 }
+          ' | tee artifacts/loaded-dependencies.txt
+
+          nm -u "$DYLIB" | tee artifacts/undefined-symbols.txt
+
+          if grep -Eiq 'CydiaSubstrate|MobileSubstrate|libsubstrate|ElleKit' artifacts/loaded-dependencies.txt; then
+            echo "ERROR: la dylib carga realmente un framework de jailbreak"
+            exit 1
+          fi
+
+          if grep -Eiq 'MSHook|Substrate|ElleKit' artifacts/undefined-symbols.txt; then
+            echo "ERROR: la dylib contiene símbolos externos de un cargador de jailbreak"
+            exit 1
+          fi
+
+          echo "[OK] LC_ID_DYLIB ignorado correctamente; no hay dependencias LC_LOAD_* de jailbreak"
+
+          cp "$DYLIB" artifacts/NikaidoInspector.dylib
+          cp "$DEB" artifacts/
+          cp NikaidoInspector.plist artifacts/
+          cp build.log artifacts/
+          shasum -a 256 artifacts/* > artifacts/SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NikaidoInspector-0.0.2
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
