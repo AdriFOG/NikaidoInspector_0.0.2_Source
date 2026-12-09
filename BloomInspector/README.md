@@ -1,23 +1,9 @@
-# BloomInspector 0.1.0-alpha.1
+# BloomInspector 0.1.0-alpha.2
 
-Tweak experimental de diagnóstico pasivo para un guest seleccionado en Bloombox. No modifica fechas, no impide borrados y no transmite información.
+Diagnóstico pasivo de un guest seleccionado. Importa el dylib en una carpeta exclusiva de tweaks, nunca global; asigna esa carpeta al guest y comprueba que el cargador de tweaks no esté deshabilitado. Respalda datos antes de abrir el guest.
 
-## Activación
-1. Respalda los datos del guest antes de abrirlo.
-2. Coloca BloomInspector.dylib en un grupo de tweaks **exclusivo** para el guest, nunca global.
-3. En Documents del contenedor del guest crea BloomInspector.enable, con el bundle ID exacto del guest como único texto. Sin esta autorización no instala hooks. Si Bloombox presenta el ID del host o el directorio del host, no se activa.
-4. Abre el guest y busca Documents/BloomInspector.jsonl. Exporta manualmente ese archivo después de revisarlo. Elimina el marcador y reinicia el guest para desactivar.
+Al iniciar, la bolita azul BI confirma que la biblioteca llegó a la interfaz. Tócala y elige Activar diagnóstico. La bolita verde indica que hay hooks instalados. Puedes exportar BloomInspector.jsonl desde el mismo panel. Guarda el consentimiento local para próximos arranques; desactívalo desde el menú y reinicia. Revisa el reporte antes de compartirlo. No borra ni cambia la fecha, ni bloquea operaciones ni envía información.
 
-## Qué registra
-- Consultas a NSDate.date, muestreadas.
-- Intentos y resultados de borrado mediante NSFileManager.
-- Categorías de preferencias relacionadas con fechas (sin valores).
-- Hosts de solicitudes NSURLSession compatibles (sin URL completa, credenciales ni cuerpo).
-- Trazas limitadas de llamadas. Los nombres relativos de archivos pueden ser privados; revisa el reporte antes de compartirlo.
-- Máximo 2 MiB de registro; no se envía nada a la red.
+Registra consultas muestreadas de NSDate.date, borrados NSFileManager, categorías de preferencias y hosts de solicitudes NSURLSession; no registra valores de preferencias ni cuerpos. Límite 2 MiB. No cubre todo el código C/C++/Swift ni el sistema Android invitado. No captura el arranque anterior a la aparición de UI. Si el bundle del guest no se distingue del host, no se activa. Sin prueba en dispositivo.
 
-## Límites
-No observa código POSIX/C++/Swift que no pase por los métodos instrumentados, ni el Android invitado directamente. No es un antivirus ni un sandbox. No garantiza la conservación de datos. Compatibilidad con el guest desconocido y el runtime Bloombox aún sin validar. El tweak requiere inyección y firma compatibles; no modifica los permisos del dispositivo.
-
-## Compilar
-En macOS con Xcode: `bash BloomInspector/build.sh`. Resultado: `BloomInspector/dist/BloomInspector.dylib`, sin firma de distribución. No hace falta el IPA original para compilar.
+Compila con bash BloomInspector/build.sh en macOS + Xcode. El resultado es dist/BloomInspector.dylib dentro de BloomInspector; requiere firma/inyección compatible.
