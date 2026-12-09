@@ -7,6 +7,9 @@
 #import <errno.h>
 #import <sys/stat.h>
 #import <stdatomic.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <math.h>
 
 static NSString *reportPath;
 static NSString *homePath;
@@ -14,7 +17,12 @@ static os_unfair_lock logLock = OS_UNFAIR_LOCK_INIT;
 static _Thread_local BOOL insideLog;
 static _Atomic unsigned dateCount;
 static const off_t maxLog = 2 * 1024 * 1024;
-static IMP oldDate, oldRemovePath, oldRemoveURL, oldSet, oldTask;
+static IMP oldDate, oldRemovePath, oldRemoveURL, oldSet, oldTask, oldGet, oldDateInterval, oldDateSinceNow;
+static _Atomic unsigned guestDateCount, prefReadCount;
+static NSString *guestBundlePath;
+static NSString *guestExecutable;
+static _Atomic bool inventoryRunning;
+static const unsigned maxDateEvents=180;
 static NSString *scopePath(NSString *p) {
     if (![p isKindOfClass:NSString.class]) return @"unknown";
     NSString *s = p.stringByStandardizingPath;
@@ -34,13 +42,13 @@ static void record(NSString *kind, NSDictionary *details) {
         event[@"uptime"] = @(NSProcessInfo.processInfo.systemUptime);
         NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
         if (data) {
+            NSMutableData *line = [data mutableCopy];
+            [line appendBytes:"\n" length:1];
             os_unfair_lock_lock(&logLock);
             int fd = open(reportPath.fileSystemRepresentation, O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW, 0600);
             if (fd >= 0) {
                 struct stat st;
                 if (fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_size+(off_t)data.length+1 <= maxLog) {
-                    NSMutableData *line = [data mutableCopy];
-                    [line appendBytes:"\n" length:1];
                     const uint8_t *ptr=line.bytes;
                     size_t left=line.length;
                     while (left) {
@@ -58,17 +66,52 @@ static void record(NSString *kind, NSDictionary *details) {
     insideLog = NO;
     errno = savedErrno;
 }
-static NSArray *frames(void) {
-    NSArray *a = NSThread.callStackSymbols;
-    NSUInteger count = MIN(a.count, 10);
-    return count > 2 ? [a subarrayWithRange:NSMakeRange(2,count-2)] : @[];
+// Return only frames belonging to the selected guest bundle. No system addresses.
+static NSArray *guestFrames(void) {
+    if (insideLog || !guestBundlePath.length) return @[];
+    insideLog=YES;
+    NSMutableArray *out=[NSMutableArray array];
+    @try {
+        NSArray<NSNumber *> *addresses=NSThread.callStackReturnAddresses;
+        for(NSUInteger i=2;i<MIN(addresses.count,24);i++){
+            uintptr_t p=(uintptr_t)addresses[i].unsignedLongLongValue;
+            Dl_info info={0};
+            if(!dladdr((void*)p,&info)||!info.dli_fname||!info.dli_fbase) continue;
+            NSString *image=[NSString stringWithUTF8String:info.dli_fname];
+            if(![image hasPrefix:[guestBundlePath stringByAppendingString:@"/"]] &&
+               ![image isEqualToString:guestExecutable]) continue;
+            if([image.lastPathComponent hasPrefix:@"BloomInspector"]) continue;
+            [out addObject:@{@"image":image.lastPathComponent ?: @"unknown",@"offset":@((unsigned long long)(p-(uintptr_t)info.dli_fbase))}];
+            if(out.count>=8)break;
+        }
+    } @catch(__unused NSException *e) {}
+    insideLog=NO;
+    return out;
+}
+static NSArray *frames(void) { return guestFrames(); }
+static void observeDate(NSString *kind) {
+    if(insideLog)return;
+    unsigned n=atomic_fetch_add_explicit(&dateCount,1,memory_order_relaxed);
+    if(n>6000 && n%32!=0)return;
+    if(atomic_load_explicit(&guestDateCount,memory_order_relaxed)>=maxDateEvents)return;
+    NSArray *stack=guestFrames();
+    if(!stack.count)return;
+    unsigned k=atomic_fetch_add_explicit(&guestDateCount,1,memory_order_relaxed);
+    if(k<maxDateEvents)record(@"guest_date",@{@"api":kind,@"stack":stack,@"count":@(k+1)});
 }
 static id hookDate(id self, SEL cmd) {
-    id result = ((id(*)(id,SEL))oldDate)(self,cmd);
-    if (!insideLog) {
-        unsigned n=atomic_fetch_add_explicit(&dateCount,1,memory_order_relaxed);
-        if (n<20 || n%1024==0) record(@"date",@{@"count":@(n+1),@"stack":frames()});
-    }
+    id result=((id(*)(id,SEL))oldDate)(self,cmd);
+    observeDate(@"+NSDate.date");
+    return result;
+}
+static id hookDateInterval(id self, SEL cmd, NSTimeInterval t) {
+    id result=((id(*)(id,SEL,NSTimeInterval))oldDateInterval)(self,cmd,t);
+    observeDate(@"+NSDate.dateWithTimeIntervalSince1970:");
+    return result;
+}
+static NSTimeInterval hookDateSinceNow(id self, SEL cmd) {
+    NSTimeInterval result=((NSTimeInterval(*)(id,SEL))oldDateSinceNow)(self,cmd);
+    observeDate(@"-NSDate.timeIntervalSinceNow");
     return result;
 }
 static BOOL hookRemovePath(id self, SEL cmd, NSString *path, NSError **error) {
@@ -83,21 +126,36 @@ static BOOL hookRemoveURL(id self, SEL cmd, NSURL *url, NSError **error) {
     record(@"remove_url_result",@{@"path":scopePath(url.path),@"success":@(ok)});
     return ok;
 }
+static NSString *dateCategory(NSString *key) {
+    if(![key isKindOfClass:NSString.class]||key.length>180)return nil;
+    NSString *s=key.lowercaseString;
+    for(NSString *term in @[@"expir",@"trial",@"deadline",@"install",@"firstlaunch",@"first_launch",@"alpha",@"validuntil",@"valid_until",@"timestamp",@"createdat",@"created_at",@"starttime",@"start_time"])if([s containsString:term])return term;
+    return nil;
+}
+static void observePreference(NSString *operation, NSString *key, id value) {
+    if(insideLog)return;
+    NSString *category=dateCategory(key);
+    if(!category || atomic_load_explicit(&prefReadCount,memory_order_relaxed)>=120)return;
+    NSArray *stack=guestFrames();
+    if(!stack.count)return;
+    unsigned n=atomic_fetch_add_explicit(&prefReadCount,1,memory_order_relaxed);
+    if(n>=120)return;
+    // Do not collect values, credentials or arbitrary preference names.
+    NSString *type=value ? NSStringFromClass([value class]) : @"nil";
+    record(@"guest_preference",@{@"operation":operation,@"category":category,@"value_type":type,@"stack":stack});
+}
 static void hookSet(id self, SEL cmd, id value, NSString *key) {
-    // Never log preference values or arbitrary keys.
-    if ([key isKindOfClass:NSString.class]) {
-        NSString *lower=key.lowercaseString;
-        for (NSString *term in @[@"expir",@"trial",@"deadline",@"install",@"firstlaunch",@"alpha"]) {
-            if ([lower containsString:term]) {
-                record(@"preference_write",@{@"category":term,@"stack":frames()}); break;
-            }
-        }
-    }
+    observePreference(@"write",key,value);
     ((void(*)(id,SEL,id,NSString*))oldSet)(self,cmd,value,key);
+}
+static id hookGet(id self, SEL cmd, NSString *key) {
+    id value=((id(*)(id,SEL,NSString*))oldGet)(self,cmd,key);
+    observePreference(@"read",key,value);
+    return value;
 }
 static NSURLSessionDataTask *hookTask(id self, SEL cmd, NSURLRequest *request, void (^completion)(NSData*,NSURLResponse*,NSError*)) {
     NSString *host=request.URL.host;
-    if (host.length) record(@"request_created",@{@"host":host});
+    if (!insideLog && host.length) { NSArray *stack=guestFrames(); if(stack.count)record(@"request_created",@{@"host":host,@"stack":stack}); }
     return ((id(*)(id,SEL,id,id))oldTask)(self,cmd,request,completion);
 }
 static BOOL install(Class cls, SEL selector, IMP replacement, IMP *original) {
@@ -114,8 +172,7 @@ static UIButton *inspectorButton;
 static NSString *targetBundle(void) {
     NSString *bundle=NSBundle.mainBundle.bundleIdentifier ?: @"";
     NSString *lower=bundle.lowercaseString;
-    if (!bundle.length || [lower containsString:@"bloombox"] ||
-        [lower containsString:@"livecontainer"] || [lower containsString:@"mediabloom"]) return nil;
+    if (![lower isEqualToString:@"app.twoyi"]) return nil;
     return bundle;
 }
 static NSString *markerPath(void) {
@@ -127,9 +184,11 @@ static BOOL activate(void) {
     NSString *bundle=targetBundle();
     if (!bundle) return NO;
     homePath=[NSHomeDirectory() copy];
+    guestBundlePath=[NSBundle.mainBundle.bundlePath copy];
+    guestExecutable=[NSBundle.mainBundle.executablePath copy];
     NSString *docs=[homePath stringByAppendingPathComponent:@"Documents"];
     if (![[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
-    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector.jsonl"];
+    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector-alpha3.jsonl"];
     int fd=open(candidate.fileSystemRepresentation,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW,0600);
     if(fd<0) return NO;
     struct stat st;
@@ -138,13 +197,65 @@ static BOOL activate(void) {
     if(!valid) return NO;
     reportPath=[candidate copy];
     BOOL d=install(object_getClass(NSDate.class),@selector(date),(IMP)hookDate,&oldDate);
+    BOOL di=install(object_getClass(NSDate.class),@selector(dateWithTimeIntervalSince1970:),(IMP)hookDateInterval,&oldDateInterval);
+    BOOL dn=install(NSDate.class,@selector(timeIntervalSinceNow),(IMP)hookDateSinceNow,&oldDateSinceNow);
+    BOOL g=install(NSUserDefaults.class,@selector(objectForKey:),(IMP)hookGet,&oldGet);
     BOOL p=install(NSFileManager.class,@selector(removeItemAtPath:error:),(IMP)hookRemovePath,&oldRemovePath);
     BOOL u=install(NSFileManager.class,@selector(removeItemAtURL:error:),(IMP)hookRemoveURL,&oldRemoveURL);
     BOOL s=install(NSUserDefaults.class,@selector(setObject:forKey:),(IMP)hookSet,&oldSet);
     BOOL n=install(NSURLSession.class,@selector(dataTaskWithRequest:completionHandler:),(IMP)hookTask,&oldTask);
-    running=d||p||u||s||n;
-    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.2",@"date":@(d),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"network":@(n)});
+    running=d||di||dn||g||p||u||s||n;
+    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.3",@"date":@(d),@"dateInterval":@(di),@"dateSinceNow":@(dn),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"preferenceRead":@(g),@"network":@(n)});
     return running;
+}
+// Metadata only: no file contents, no recursive following of symlinks.
+static void inventory(void) {
+    if(!running || atomic_exchange_explicit(&inventoryRunning,true,memory_order_relaxed))return;
+    // dyld enumeration is a snapshot of current loaded images; no patching native imports.
+    NSMutableArray *images=[NSMutableArray array];
+    uint32_t total=MIN(_dyld_image_count(),4096u);
+    for(uint32_t i=0;i<total && images.count<120;i++){
+        const char *p=_dyld_get_image_name(i);
+        if(!p)continue;
+        NSString *image=[NSString stringWithUTF8String:p];
+        if([image hasPrefix:[guestBundlePath stringByAppendingString:@"/"]] || [image isEqualToString:guestExecutable]){
+            [images addObject:image.lastPathComponent ?: @"unknown"];
+        }
+    }
+    record(@"guest_images",@{@"images":images,@"dyld_snapshot":@(total)});
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            @try {
+                NSFileManager *fm=[NSFileManager new];
+                NSArray *keys=@[NSURLIsRegularFileKey,NSURLIsDirectoryKey,NSURLIsSymbolicLinkKey,NSURLFileSizeKey];
+                NSMutableArray *large=[NSMutableArray array];
+                NSUInteger visited=0;
+                BOOL capped=NO;
+                // Only own sandbox roots; exclude temp, preferences and symlink trees.
+                for(NSString *root in @[@"Documents",@"Library/Application Support",@"Library/Caches"]){
+                    NSString *p=[homePath stringByAppendingPathComponent:root];
+                    NSString *resolved=p.stringByResolvingSymlinksInPath;
+                    if(![resolved hasPrefix:[homePath.stringByResolvingSymlinksInPath stringByAppendingString:@"/"]])continue;
+                    NSDirectoryEnumerator *it=[fm enumeratorAtURL:[NSURL fileURLWithPath:p isDirectory:YES] includingPropertiesForKeys:keys options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:^BOOL(__unused NSURL *url,__unused NSError *error){return YES;}];
+                    for(NSURL *url in it){
+                        if(++visited>12000){capped=YES;break;}
+                        NSDictionary *v=[url resourceValuesForKeys:keys error:nil];
+                        if([v[NSURLIsSymbolicLinkKey] boolValue]){[it skipDescendants];continue;}
+                        if(![v[NSURLIsRegularFileKey] boolValue])continue;
+                        unsigned long long size=[v[NSURLFileSizeKey] unsignedLongLongValue];
+                        if(size<8ull*1024*1024)continue;
+                        if(large.count>=120){capped=YES;break;}
+                        NSString *relative=scopePath(url.path);
+                        if(![relative isEqualToString:@"outside-data-container"])[large addObject:@{@"path":relative,@"bytes":@(size)}];
+                    }
+                    if(capped)break;
+                }
+                [large sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){return [b[@"bytes"] compare:a[@"bytes"]];}];
+                record(@"storage_inventory",@{@"files":large,@"visited":@(visited),@"capped":@(capped),@"minimum_bytes":@(8*1024*1024)});
+            } @catch(__unused NSException *e) { record(@"inventory_error",@{}); }
+            atomic_store_explicit(&inventoryRunning,false,memory_order_relaxed);
+        }
+    });
 }
 static UIWindow *guestWindow(void) {
     for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -177,12 +288,13 @@ static void refreshButton(void) {
     UIViewController *vc=presenter();
     if(!vc || [vc isKindOfClass:UIAlertController.class]) return;
     NSString *summary=running ? @"Diagnóstico activo. Solo observa. Revisa el reporte antes de compartirlo." : @"Tweak cargado. Activa el diagnóstico solo en esta app. No cambia fechas ni bloquea borrados.";
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 2" message:summary preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 3" message:summary preferredStyle:UIAlertControllerStyleAlert];
     if(!running) {
         [a addAction:[UIAlertAction actionWithTitle:@"Activar diagnóstico" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
             BOOL ok=activate();
             if(ok) [targetBundle() writeToFile:markerPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
             refreshButton();
+            if(ok) inventory();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
                 UIViewController *p=presenter();
                 if(!p || [p isKindOfClass:UIAlertController.class]) return;
@@ -192,6 +304,7 @@ static void refreshButton(void) {
             });
         }]];
     } else {
+        [a addAction:[UIAlertAction actionWithTitle:@"Escanear archivos de Android" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){inventory();}]];
         [a addAction:[UIAlertAction actionWithTitle:@"Exportar reporte" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
             if(!reportPath || ![[NSFileManager defaultManager] fileExistsAtPath:reportPath]) return;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
@@ -217,7 +330,7 @@ static BOOL attachButton(void) {
     if(!window) return NO;
     if(!running) {
         NSString *marker=[NSString stringWithContentsOfFile:markerPath() encoding:NSUTF8StringEncoding error:nil];
-        if([[marker stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:targetBundle()]) activate();
+        if([[marker stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:targetBundle()] && activate()) inventory();
     }
     if(inspectorButton.superview==window) return YES;
     [inspectorButton removeFromSuperview];
@@ -246,7 +359,14 @@ static void retryAttach(unsigned remaining) {
 }
 __attribute__((constructor)) static void start(void) {
     @autoreleasepool {
+        // Respect previously granted consent. If the guest is already identified,
+        // arm before UI; otherwise attachButton retries once its window exists.
+        if(NSThread.isMainThread && targetBundle()) {
+            NSString *marker=[NSString stringWithContentsOfFile:markerPath() encoding:NSUTF8StringEncoding error:nil];
+            if([[marker stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:targetBundle()]) activate();
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
+            if(running) inventory();
             [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){retryAttach(5);}];
             retryAttach(60);
         });
