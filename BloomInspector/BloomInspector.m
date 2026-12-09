@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "BIBinaryInspector.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
@@ -36,6 +37,9 @@ static NSUUID *vendorBefore;
 static BOOL licenseFinished;
 static IMP oldURLTask;
 static void refreshButton(void);
+static BOOL binaryScanning;
+static NSString *binaryReport;
+static NSString *binaryFailure;
 typedef void (^BICompletion)(NSData *, NSURLResponse *, NSError *);
 static NSString *scopePath(NSString *p) {
     if (![p isKindOfClass:NSString.class]) return @"unknown";
@@ -261,7 +265,7 @@ static BOOL activate(void) {
     guestExecutable=[NSBundle.mainBundle.executablePath copy];
     NSString *docs=[homePath stringByAppendingPathComponent:@"Documents"];
     if (![[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
-    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector-alpha4.jsonl"];
+    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector-alpha5.jsonl"];
     int fd=open(candidate.fileSystemRepresentation,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW,0600);
     if(fd<0) return NO;
     struct stat st;
@@ -279,7 +283,7 @@ static BOOL activate(void) {
     BOOL n=install(NSURLSession.class,@selector(dataTaskWithRequest:completionHandler:),(IMP)hookTask,&oldTask);
     BOOL nu=install(NSURLSession.class,@selector(dataTaskWithURL:completionHandler:),(IMP)hookURLTask,&oldURLTask);
     running=d||di||dn||g||p||u||s||n||nu;
-    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.4",@"date":@(d),@"dateInterval":@(di),@"dateSinceNow":@(dn),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"preferenceRead":@(g),@"network":@(n),@"networkURL":@(nu)});
+    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.5",@"date":@(d),@"dateInterval":@(di),@"dateSinceNow":@(dn),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"preferenceRead":@(g),@"network":@(n),@"networkURL":@(nu)});
     return running;
 }
 // Metadata only: no file contents, no recursive following of symlinks.
@@ -379,11 +383,11 @@ static void startLicenseCapture(void) {
 }
 static void exportLicenseCapture(void) {
     if(!licenseFinished || atomic_load(&licenseToken))return;
-    NSDictionary *report=@{@"version":@"0.1.0-alpha.4",@"mode":@"license_metadata_only",@"events":[licenseEvents copy]};
+    NSDictionary *report=@{@"version":@"0.1.0-alpha.5",@"mode":@"license_metadata_only",@"events":[licenseEvents copy]};
     NSData *json=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
     if(!json)return;
     NSString *directory=[homePath stringByAppendingPathComponent:@"Documents"];
-    NSString *file=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"BloomInspector-license-alpha4-%@.json",NSUUID.UUID.UUIDString]];
+    NSString *file=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"BloomInspector-license-alpha5-%@.json",NSUUID.UUID.UUIDString]];
     if(![json writeToFile:file options:NSDataWritingAtomic error:nil])return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         UIViewController *p=presenter(); if(!p || [p isKindOfClass:UIAlertController.class])return;
@@ -393,10 +397,43 @@ static void exportLicenseCapture(void) {
         [p presentViewController:share animated:YES completion:nil];
     });
 }
+static void shareBinaryReport(void) {
+    NSString *file=[binaryReport copy];
+    if(!file.length)return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(), ^{
+        UIViewController *p=presenter();
+        if(!p || [p isKindOfClass:UIAlertController.class])return;
+        UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:file]] applicationActivities:nil];
+        share.popoverPresentationController.sourceView=inspectorButton;
+        share.popoverPresentationController.sourceRect=inspectorButton.bounds;
+        [p presentViewController:share animated:YES completion:nil];
+    });
+}
+static void startBinaryInspection(void) {
+    if(binaryScanning || !running || atomic_load(&licenseToken))return;
+    NSString *exe=[guestExecutable copy], *bundle=[guestBundlePath copy], *docs=[homePath stringByAppendingPathComponent:@"Documents"];
+    NSString *previous=[binaryReport copy];
+    binaryScanning=YES; binaryFailure=nil;
+    refreshButton();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            NSString *output=nil;
+            @try { output=BICreateBinaryReport(exe,bundle,docs); } @catch(__unused NSException *e) {}
+            dispatch_async(dispatch_get_main_queue(), ^{
+                binaryScanning=NO;
+                if(output.length){
+                    binaryReport=output;
+                    if(previous.length && ![previous isEqualToString:output])[[NSFileManager defaultManager] removeItemAtPath:previous error:nil];
+                }else binaryFailure=@"No se pudo leer o guardar el reporte. Revisa el espacio y la identidad del ejecutable.";
+                refreshButton();
+            });
+        }
+    });
+}
 static void refreshButton(void) {
     BOOL capturing=atomic_load(&licenseToken)!=0;
-    inspectorButton.backgroundColor=capturing ? UIColor.systemOrangeColor : (running ? UIColor.systemGreenColor : UIColor.systemBlueColor);
-    inspectorButton.accessibilityLabel=capturing ? @"Diagnóstico de licencia activo" : (running ? @"BloomInspector activo" : @"Activar BloomInspector");
+    inspectorButton.backgroundColor=capturing ? UIColor.systemOrangeColor : (binaryScanning ? UIColor.systemPurpleColor : (running ? UIColor.systemGreenColor : UIColor.systemBlueColor));
+    inspectorButton.accessibilityLabel=capturing ? @"Diagnóstico de licencia activo" : (binaryScanning ? @"Analizando ejecutable" : (running ? @"BloomInspector activo" : @"Activar BloomInspector"));
 }
 @interface BIControl : NSObject
 - (void)openPanel;
@@ -407,7 +444,10 @@ static void refreshButton(void) {
     if(!vc || [vc isKindOfClass:UIAlertController.class]) return;
     NSString *summary=running ? @"Diagnóstico activo. Solo observa. Revisa el reporte antes de compartirlo." : @"Tweak cargado. Activa el diagnóstico solo en esta app. No cambia fechas ni bloquea borrados.";
     if(atomic_load(&licenseToken))summary=@"Captura de licencia activa (máximo 2 minutos). No registra la clave, respuestas ni datos del dispositivo. Termina la captura tras reproducir el error.";
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 4" message:summary preferredStyle:UIAlertControllerStyleAlert];
+    if(binaryScanning)summary=@"Analizando el ejecutable por fragmentos. Puedes cerrar este menú y volver cuando BI esté verde.";
+    else if(binaryFailure)summary=binaryFailure;
+    else if(binaryReport.length && !atomic_load(&licenseToken))summary=@"Reporte binario listo. Puedes exportarlo sin copiar el ejecutable.";
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 5" message:summary preferredStyle:UIAlertControllerStyleAlert];
     if(!running) {
         [a addAction:[UIAlertAction actionWithTitle:@"Activar diagnóstico" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
             BOOL ok=activate();
@@ -424,7 +464,11 @@ static void refreshButton(void) {
         }]];
     } else if(atomic_load(&licenseToken)) {
         [a addAction:[UIAlertAction actionWithTitle:@"Terminar y exportar diagnóstico" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){stopLicenseCapture();exportLicenseCapture();}]];
+    } else if(binaryScanning) {
+        // Avoid starting competing captures while reading the executable.
     } else {
+        [a addAction:[UIAlertAction actionWithTitle:@"Analizar ejecutable Twoyi" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){startBinaryInspection();}]];
+        if(binaryReport.length)[a addAction:[UIAlertAction actionWithTitle:@"Exportar reporte binario" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){shareBinaryReport();}]];
         [a addAction:[UIAlertAction actionWithTitle:@"Iniciar diagnóstico de licencia (2 min)" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){startLicenseCapture();}]];
         if(licenseFinished)[a addAction:[UIAlertAction actionWithTitle:@"Exportar diagnóstico de licencia" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){exportLicenseCapture();}]];
         [a addAction:[UIAlertAction actionWithTitle:@"Escanear archivos de Android" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){inventory();}]];
