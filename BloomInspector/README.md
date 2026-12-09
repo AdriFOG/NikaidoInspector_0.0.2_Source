@@ -1,11 +1,16 @@
-# BloomInspector 0.1.0-alpha.3 — Twoyi diagnostic
+# BloomInspector 0.1.0-alpha.4 — Twoyi
 
-Only activates inside app.twoyi. Remove Alpha 2 before installing Alpha 3; do not load both. Assign the dylib to Twoyi's exclusive tweak folder. Back up your guest data before testing.
+Solo app.twoyi. Retira Alpha 3 antes de cargar Alpha 4 en una carpeta de tweaks exclusiva. Respalda los datos antes de probar.
 
-Open the guest, tap BI and activate if needed. The prior consent marker may activate the diagnostic before the UI appears if the runtime has already established the guest identity and home. Restart the guest after granting consent. Tap BI → Escanear archivos de Android after Android finishes loading; then export BloomInspector-alpha3.jsonl.
+## Diagnóstico de licencia
+1. Abre Twoyi y activa BI si está azul.
+2. Toca BI → Iniciar diagnóstico de licencia (2 min). La bolita naranja confirma la captura.
+3. Abre Manager, introduce tu licencia legítima y reproduce el error.
+4. BI → Terminar y exportar diagnóstico. Si se agota el tiempo, selecciona Exportar diagnóstico de licencia.
+5. Comparte únicamente BloomInspector-license-alpha4-*.json después de revisarlo.
 
-New: filtered guest-image stack offsets, NSDate date and interval observations, relevant NSUserDefaults read/write categories (no values), loaded guest image inventory, and bounded metadata-only inventory of large files in Documents and Library/Application Support and Caches. Does not read disk image contents or modify files. The log itself is capped at 2 MiB. Review paths and hosts before sharing.
+Captura local, temporal, limitada a 128 eventos de red más inicio/fin. Registra solicitudes NSURLSession con completion handler observables, estado HTTP, códigos de error de dominios conocidos y tiempo desde la creación de la tarea hasta su respuesta (no necesariamente latencia de red). Los hosts de twoyi.app se reconocen; otros nombres y subdominios se ocultan. No registra claves, rutas de URL, consultas, encabezados, cuerpos, mensajes de error, ni identificadores del dispositivo. Compara únicamente si el ID de proveedor de iOS cambia dentro de la misma captura; no demuestra qué ID usa Twoyi. Durante la captura se pausa el registro general. No modifica solicitudes, respuestas, validaciones ni fechas. No se comunica con servidores propios.
 
-Limits: Objective-C API hooks only; native C/C++ time calls are not hooked. Native guest dylibs may appear in stack offsets and image inventory. Early startup coverage depends on loader timing. No expiration bypass, deletion prevention, or backup/restore implementation. Do not rely on this diagnostic to protect data.
+Limitaciones: no cubre conexiones nativas, sesiones con delegado o métodos que evitan los hooks; solicitudes iniciadas antes de la captura y respuestas posteriores al cierre pueden faltar. HTTP 200 no prueba que una licencia sea válida; ausencia de eventos no prueba validación local. El reporte queda en memoria hasta exportarlo, y se pierde al cerrar la app. Alpha 3 conserva inventario de archivos y diagnóstico general; no hay copia de seguridad/restauración funcional.
 
-Build: bash BloomInspector/build.sh on macOS with Xcode. Output: BloomInspector/dist/BloomInspector.dylib.
+Compila con bash BloomInspector/build.sh en macOS con Xcode. Output: BloomInspector/dist/BloomInspector.dylib.

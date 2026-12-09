@@ -18,6 +18,6 @@ jobs:
         run: bash BloomInspector/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: BloomInspector-alpha-3
+          name: BloomInspector-alpha-4
           path: BloomInspector/dist/BloomInspector.dylib
           if-no-files-found: error

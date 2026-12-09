@@ -24,6 +24,19 @@ static NSString *guestBundlePath;
 static NSString *guestExecutable;
 static _Atomic bool inventoryRunning;
 static const unsigned maxDateEvents=180;
+// License diagnostics are opt-in, local, bounded and metadata-only.
+static _Atomic unsigned licenseToken;
+static _Atomic unsigned licenseSequence;
+static _Thread_local BOOL wrappingTask;
+static unsigned nextLicenseToken;
+static NSMutableArray<NSDictionary *> *licenseEvents;
+static NSUInteger licenseDropped;
+static NSTimeInterval licenseStartTime;
+static NSUUID *vendorBefore;
+static BOOL licenseFinished;
+static IMP oldURLTask;
+static void refreshButton(void);
+typedef void (^BICompletion)(NSData *, NSURLResponse *, NSError *);
 static NSString *scopePath(NSString *p) {
     if (![p isKindOfClass:NSString.class]) return @"unknown";
     NSString *s = p.stringByStandardizingPath;
@@ -34,7 +47,7 @@ static NSString *scopePath(NSString *p) {
     return @"outside-data-container";
 }
 static void record(NSString *kind, NSDictionary *details) {
-    if (insideLog || !reportPath) return;
+    if (insideLog || !reportPath || atomic_load(&licenseToken)) return;
     int savedErrno = errno;
     insideLog = YES;
     @try {
@@ -91,7 +104,7 @@ static NSArray *guestFrames(void) {
 }
 static NSArray *frames(void) { return guestFrames(); }
 static void observeDate(NSString *kind) {
-    if(insideLog)return;
+    if(insideLog || atomic_load(&licenseToken))return;
     unsigned n=atomic_fetch_add_explicit(&dateCount,1,memory_order_relaxed);
     if(n>6000 && n%32!=0)return;
     if(atomic_load_explicit(&guestDateCount,memory_order_relaxed)>=maxDateEvents)return;
@@ -134,7 +147,7 @@ static NSString *dateCategory(NSString *key) {
     return nil;
 }
 static void observePreference(NSString *operation, NSString *key, id value) {
-    if(insideLog)return;
+    if(insideLog || atomic_load(&licenseToken))return;
     NSString *category=dateCategory(key);
     if(!category || atomic_load_explicit(&prefReadCount,memory_order_relaxed)>=120)return;
     NSArray *stack=guestFrames();
@@ -154,10 +167,69 @@ static id hookGet(id self, SEL cmd, NSString *key) {
     observePreference(@"read",key,value);
     return value;
 }
-static NSURLSessionDataTask *hookTask(id self, SEL cmd, NSURLRequest *request, void (^completion)(NSData*,NSURLResponse*,NSError*)) {
-    NSString *host=request.URL.host;
-    if (!insideLog && host.length) { NSArray *stack=guestFrames(); if(stack.count)record(@"request_created",@{@"host":host,@"stack":stack}); }
-    return ((id(*)(id,SEL,id,id))oldTask)(self,cmd,request,completion);
+// Never export arbitrary hostnames: license data could be encoded in a subdomain.
+static NSString *safeHost(NSURL *url) {
+    NSString *h=url.host.lowercaseString;
+    if(!h.length)return @"unavailable";
+    if([h isEqualToString:@"twoyi.app"])return @"twoyi.app";
+    if([h hasSuffix:@".twoyi.app"])return @"subdomain of twoyi.app (redacted)";
+    return @"other host (redacted)";
+}
+static void appendLicenseEvent(unsigned token, NSDictionary *event, NSTimeInterval when) {
+    if(!token)return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if(atomic_load(&licenseToken)!=token)return;
+        if(licenseEvents.count>=128){licenseDropped++;return;}
+        NSMutableDictionary *entry=[event mutableCopy];
+        entry[@"elapsed_ms"]=@((NSInteger)(MAX(0,when-licenseStartTime)*1000));
+        [licenseEvents addObject:entry];
+    });
+}
+static BICompletion wrapLicenseCompletion(unsigned token, NSURL *url, BICompletion original) {
+    unsigned seq=atomic_fetch_add(&licenseSequence,1)+1;
+    NSTimeInterval started=NSProcessInfo.processInfo.systemUptime;
+    appendLicenseEvent(token,@{@"event":@"request_created",@"request":@(seq),@"host":safeHost(url),@"completion_observable":@(original!=nil)},started);
+    if(!original)return nil; // Never change delegate-based semantics.
+    return ^(NSData *data, NSURLResponse *response, NSError *error){
+        if(atomic_load(&licenseToken)==token){
+            @try {
+                NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+                NSInteger status=[response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse*)response).statusCode : 0;
+                NSString *domain=@"none";
+                if(error){
+                    if([error.domain isEqualToString:NSURLErrorDomain])domain=@"NSURLErrorDomain";
+                    else if([error.domain isEqualToString:NSPOSIXErrorDomain])domain=@"NSPOSIXErrorDomain";
+                    else if([error.domain isEqualToString:NSCocoaErrorDomain])domain=@"NSCocoaErrorDomain";
+                    else domain=@"other (redacted)";
+                }
+                NSInteger code=error && ![domain isEqualToString:@"other (redacted)"] ? error.code : 0;
+                appendLicenseEvent(token,@{@"event":@"request_completed",@"request":@(seq),@"host":safeHost(response.URL),@"http_status":@(status),@"error_domain":domain,@"error_code":@(code),@"creation_to_completion_ms":@((NSInteger)(MAX(0,now-started)*1000))},now);
+            } @catch(__unused NSException *e) {}
+        }
+        // Forward exactly the original response; never inspect body, headers or error userInfo.
+        original(data,response,error);
+    };
+}
+static NSURLSessionDataTask *hookTask(id self, SEL cmd, NSURLRequest *request, BICompletion completion) {
+    unsigned token=atomic_load(&licenseToken);
+    if(wrappingTask || insideLog)return ((id(*)(id,SEL,id,BICompletion))oldTask)(self,cmd,request,completion);
+    if(!token){
+        NSString *host=request.URL.host;
+        if(host.length){NSArray *stack=guestFrames();if(stack.count)record(@"request_created",@{@"host":safeHost(request.URL),@"stack":stack});}
+        return ((id(*)(id,SEL,id,BICompletion))oldTask)(self,cmd,request,completion);
+    }
+    BICompletion wrapped=wrapLicenseCompletion(token,request.URL,completion);
+    wrappingTask=YES;
+    @try {return ((id(*)(id,SEL,id,BICompletion))oldTask)(self,cmd,request,wrapped);}
+    @finally {wrappingTask=NO;}
+}
+static NSURLSessionDataTask *hookURLTask(id self, SEL cmd, NSURL *url, BICompletion completion) {
+    unsigned token=atomic_load(&licenseToken);
+    if(!token || wrappingTask || insideLog)return ((id(*)(id,SEL,id,BICompletion))oldURLTask)(self,cmd,url,completion);
+    BICompletion wrapped=wrapLicenseCompletion(token,url,completion);
+    wrappingTask=YES;
+    @try {return ((id(*)(id,SEL,id,BICompletion))oldURLTask)(self,cmd,url,wrapped);}
+    @finally {wrappingTask=NO;}
 }
 static BOOL install(Class cls, SEL selector, IMP replacement, IMP *original) {
     Method m=class_getInstanceMethod(cls,selector);
@@ -189,7 +261,7 @@ static BOOL activate(void) {
     guestExecutable=[NSBundle.mainBundle.executablePath copy];
     NSString *docs=[homePath stringByAppendingPathComponent:@"Documents"];
     if (![[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
-    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector-alpha3.jsonl"];
+    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector-alpha4.jsonl"];
     int fd=open(candidate.fileSystemRepresentation,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW,0600);
     if(fd<0) return NO;
     struct stat st;
@@ -205,8 +277,9 @@ static BOOL activate(void) {
     BOOL u=install(NSFileManager.class,@selector(removeItemAtURL:error:),(IMP)hookRemoveURL,&oldRemoveURL);
     BOOL s=install(NSUserDefaults.class,@selector(setObject:forKey:),(IMP)hookSet,&oldSet);
     BOOL n=install(NSURLSession.class,@selector(dataTaskWithRequest:completionHandler:),(IMP)hookTask,&oldTask);
-    running=d||di||dn||g||p||u||s||n;
-    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.3",@"date":@(d),@"dateInterval":@(di),@"dateSinceNow":@(dn),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"preferenceRead":@(g),@"network":@(n)});
+    BOOL nu=install(NSURLSession.class,@selector(dataTaskWithURL:completionHandler:),(IMP)hookURLTask,&oldURLTask);
+    running=d||di||dn||g||p||u||s||n||nu;
+    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.4",@"date":@(d),@"dateInterval":@(di),@"dateSinceNow":@(dn),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"preferenceRead":@(g),@"network":@(n),@"networkURL":@(nu)});
     return running;
 }
 // Metadata only: no file contents, no recursive following of symlinks.
@@ -277,9 +350,53 @@ static UIViewController *presenter(void) {
     }
     return vc;
 }
+// All session state and report assembly live on the main queue.
+static void stopLicenseCapture(void) {
+    unsigned token=atomic_exchange(&licenseToken,0);
+    if(!token)return;
+    NSUUID *after=UIDevice.currentDevice.identifierForVendor;
+    NSString *result=(!vendorBefore||!after)?@"unavailable":([vendorBefore isEqual:after]?@"unchanged":@"changed");
+    vendorBefore=nil;
+    [licenseEvents addObject:@{@"event":@"capture_finished",@"elapsed_ms":@((NSInteger)((NSProcessInfo.processInfo.systemUptime-licenseStartTime)*1000)),@"ios_vendor_id_comparison":result,@"dropped":@(licenseDropped)}];
+    licenseFinished=YES;
+    refreshButton();
+}
+static void startLicenseCapture(void) {
+    if(!running || atomic_load(&licenseToken))return;
+    licenseEvents=[NSMutableArray array];
+    licenseDropped=0;
+    licenseFinished=NO;
+    vendorBefore=UIDevice.currentDevice.identifierForVendor;
+    licenseStartTime=NSProcessInfo.processInfo.systemUptime;
+    unsigned token=++nextLicenseToken;
+    if(!token)token=++nextLicenseToken;
+    [licenseEvents addObject:@{@"event":@"capture_started",@"elapsed_ms":@0,@"request_hook":@(oldTask!=NULL),@"url_hook":@(oldURLTask!=NULL)}];
+    atomic_store(&licenseToken,token);
+    refreshButton();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if(atomic_load(&licenseToken)==token)stopLicenseCapture();
+    });
+}
+static void exportLicenseCapture(void) {
+    if(!licenseFinished || atomic_load(&licenseToken))return;
+    NSDictionary *report=@{@"version":@"0.1.0-alpha.4",@"mode":@"license_metadata_only",@"events":[licenseEvents copy]};
+    NSData *json=[NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+    if(!json)return;
+    NSString *directory=[homePath stringByAppendingPathComponent:@"Documents"];
+    NSString *file=[directory stringByAppendingPathComponent:[NSString stringWithFormat:@"BloomInspector-license-alpha4-%@.json",NSUUID.UUID.UUIDString]];
+    if(![json writeToFile:file options:NSDataWritingAtomic error:nil])return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        UIViewController *p=presenter(); if(!p || [p isKindOfClass:UIAlertController.class])return;
+        UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:file]] applicationActivities:nil];
+        share.popoverPresentationController.sourceView=inspectorButton;
+        share.popoverPresentationController.sourceRect=inspectorButton.bounds;
+        [p presentViewController:share animated:YES completion:nil];
+    });
+}
 static void refreshButton(void) {
-    inspectorButton.backgroundColor=running ? UIColor.systemGreenColor : UIColor.systemBlueColor;
-    inspectorButton.accessibilityLabel=running ? @"BloomInspector activo" : @"Activar BloomInspector";
+    BOOL capturing=atomic_load(&licenseToken)!=0;
+    inspectorButton.backgroundColor=capturing ? UIColor.systemOrangeColor : (running ? UIColor.systemGreenColor : UIColor.systemBlueColor);
+    inspectorButton.accessibilityLabel=capturing ? @"Diagnóstico de licencia activo" : (running ? @"BloomInspector activo" : @"Activar BloomInspector");
 }
 @interface BIControl : NSObject
 - (void)openPanel;
@@ -289,7 +406,8 @@ static void refreshButton(void) {
     UIViewController *vc=presenter();
     if(!vc || [vc isKindOfClass:UIAlertController.class]) return;
     NSString *summary=running ? @"Diagnóstico activo. Solo observa. Revisa el reporte antes de compartirlo." : @"Tweak cargado. Activa el diagnóstico solo en esta app. No cambia fechas ni bloquea borrados.";
-    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 3" message:summary preferredStyle:UIAlertControllerStyleAlert];
+    if(atomic_load(&licenseToken))summary=@"Captura de licencia activa (máximo 2 minutos). No registra la clave, respuestas ni datos del dispositivo. Termina la captura tras reproducir el error.";
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 4" message:summary preferredStyle:UIAlertControllerStyleAlert];
     if(!running) {
         [a addAction:[UIAlertAction actionWithTitle:@"Activar diagnóstico" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
             BOOL ok=activate();
@@ -304,7 +422,11 @@ static void refreshButton(void) {
                 [p presentViewController:notice animated:YES completion:nil];
             });
         }]];
+    } else if(atomic_load(&licenseToken)) {
+        [a addAction:[UIAlertAction actionWithTitle:@"Terminar y exportar diagnóstico" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){stopLicenseCapture();exportLicenseCapture();}]];
     } else {
+        [a addAction:[UIAlertAction actionWithTitle:@"Iniciar diagnóstico de licencia (2 min)" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){startLicenseCapture();}]];
+        if(licenseFinished)[a addAction:[UIAlertAction actionWithTitle:@"Exportar diagnóstico de licencia" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){exportLicenseCapture();}]];
         [a addAction:[UIAlertAction actionWithTitle:@"Escanear archivos de Android" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){inventory();}]];
         [a addAction:[UIAlertAction actionWithTitle:@"Exportar reporte" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
             if(!reportPath || ![[NSFileManager defaultManager] fileExistsAtPath:reportPath]) return;
