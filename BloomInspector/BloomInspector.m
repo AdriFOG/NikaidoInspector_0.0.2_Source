@@ -109,23 +109,146 @@ static BOOL install(Class cls, SEL selector, IMP replacement, IMP *original) {
     }
     return YES;
 }
+static BOOL running = NO;
+static UIButton *inspectorButton;
+static NSString *targetBundle(void) {
+    NSString *bundle=NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSString *lower=bundle.lowercaseString;
+    if (!bundle.length || [lower containsString:@"bloombox"] ||
+        [lower containsString:@"livecontainer"] || [lower containsString:@"mediabloom"]) return nil;
+    return bundle;
+}
+static NSString *markerPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/BloomInspector.enable"];
+}
+// Main-thread only. Install once, after guest identification and user consent.
+static BOOL activate(void) {
+    if (running) return YES;
+    NSString *bundle=targetBundle();
+    if (!bundle) return NO;
+    homePath=[NSHomeDirectory() copy];
+    NSString *docs=[homePath stringByAppendingPathComponent:@"Documents"];
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    NSString *candidate=[docs stringByAppendingPathComponent:@"BloomInspector.jsonl"];
+    int fd=open(candidate.fileSystemRepresentation,O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW,0600);
+    if(fd<0) return NO;
+    struct stat st;
+    BOOL valid=fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_size<maxLog;
+    close(fd);
+    if(!valid) return NO;
+    reportPath=[candidate copy];
+    BOOL d=install(object_getClass(NSDate.class),@selector(date),(IMP)hookDate,&oldDate);
+    BOOL p=install(NSFileManager.class,@selector(removeItemAtPath:error:),(IMP)hookRemovePath,&oldRemovePath);
+    BOOL u=install(NSFileManager.class,@selector(removeItemAtURL:error:),(IMP)hookRemoveURL,&oldRemoveURL);
+    BOOL s=install(NSUserDefaults.class,@selector(setObject:forKey:),(IMP)hookSet,&oldSet);
+    BOOL n=install(NSURLSession.class,@selector(dataTaskWithRequest:completionHandler:),(IMP)hookTask,&oldTask);
+    running=d||p||u||s||n;
+    record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.2",@"date":@(d),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"network":@(n)});
+    return running;
+}
+static UIWindow *guestWindow(void) {
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState!=UISceneActivationStateForegroundActive) continue;
+        for(UIWindow *w in ((UIWindowScene*)scene).windows) if(w.isKeyWindow && !w.hidden && w.rootViewController) return w;
+    }
+    return nil;
+}
+static UIViewController *presenter(void) {
+    UIViewController *vc=guestWindow().rootViewController;
+    while(vc) {
+        if(vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) vc=vc.presentedViewController;
+        else if([vc isKindOfClass:UINavigationController.class] && ((UINavigationController*)vc).visibleViewController!=vc) {
+            UIViewController *next=((UINavigationController*)vc).visibleViewController; if(!next) break; vc=next;
+        } else if([vc isKindOfClass:UITabBarController.class] && ((UITabBarController*)vc).selectedViewController!=vc) {
+            UIViewController *next=((UITabBarController*)vc).selectedViewController; if(!next) break; vc=next;
+        } else break;
+    }
+    return vc;
+}
+static void refreshButton(void) {
+    inspectorButton.backgroundColor=running ? UIColor.systemGreenColor : UIColor.systemBlueColor;
+    inspectorButton.accessibilityLabel=running ? @"BloomInspector activo" : @"Activar BloomInspector";
+}
+@interface BIControl : NSObject
+- (void)openPanel;
+@end
+@implementation BIControl
+- (void)openPanel {
+    UIViewController *vc=presenter();
+    if(!vc || [vc isKindOfClass:UIAlertController.class]) return;
+    NSString *summary=running ? @"Diagnóstico activo. Solo observa. Revisa el reporte antes de compartirlo." : @"Tweak cargado. Activa el diagnóstico solo en esta app. No cambia fechas ni bloquea borrados.";
+    UIAlertController *a=[UIAlertController alertControllerWithTitle:@"BloomInspector Alpha 2" message:summary preferredStyle:UIAlertControllerStyleAlert];
+    if(!running) {
+        [a addAction:[UIAlertAction actionWithTitle:@"Activar diagnóstico" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
+            BOOL ok=activate();
+            if(ok) [targetBundle() writeToFile:markerPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            refreshButton();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                UIViewController *p=presenter();
+                if(!p || [p isKindOfClass:UIAlertController.class]) return;
+                UIAlertController *notice=[UIAlertController alertControllerWithTitle:ok?@"BloomInspector activado":@"No se pudo activar" message:ok?@"La bolita verde indica que se está registrando.":@"Revisa el contenedor y el espacio del reporte." preferredStyle:UIAlertControllerStyleAlert];
+                [notice addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+                [p presentViewController:notice animated:YES completion:nil];
+            });
+        }]];
+    } else {
+        [a addAction:[UIAlertAction actionWithTitle:@"Exportar reporte" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
+            if(!reportPath || ![[NSFileManager defaultManager] fileExistsAtPath:reportPath]) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                UIViewController *p=presenter(); if(!p || [p isKindOfClass:UIAlertController.class]) return;
+                UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:reportPath]] applicationActivities:nil];
+                share.popoverPresentationController.sourceView=inspectorButton;
+                share.popoverPresentationController.sourceRect=inspectorButton.bounds;
+                [p presentViewController:share animated:YES completion:nil];
+            });
+        }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"Desactivar para próximo inicio" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action){
+            [[NSFileManager defaultManager] removeItemAtPath:markerPath() error:nil];
+        }]];
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+@end
+static BIControl *control;
+static BOOL attachButton(void) {
+    if(!targetBundle()) return NO;
+    UIWindow *window=guestWindow();
+    if(!window) return NO;
+    if(!running) {
+        NSString *marker=[NSString stringWithContentsOfFile:markerPath() encoding:NSUTF8StringEncoding error:nil];
+        if([[marker stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:targetBundle()]) activate();
+    }
+    if(inspectorButton.superview==window) return YES;
+    [inspectorButton removeFromSuperview];
+    if(!control) control=[BIControl new];
+    inspectorButton=[UIButton buttonWithType:UIButtonTypeSystem];
+    inspectorButton.translatesAutoresizingMaskIntoConstraints=NO;
+    [inspectorButton setTitle:@"BI" forState:UIControlStateNormal];
+    [inspectorButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    inspectorButton.titleLabel.font=[UIFont boldSystemFontOfSize:14];
+    inspectorButton.layer.cornerRadius=21;
+    inspectorButton.layer.zPosition=10000;
+    [inspectorButton addTarget:control action:@selector(openPanel) forControlEvents:UIControlEventTouchUpInside];
+    [window addSubview:inspectorButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [inspectorButton.widthAnchor constraintEqualToConstant:42],
+        [inspectorButton.heightAnchor constraintEqualToConstant:42],
+        [inspectorButton.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [inspectorButton.topAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.topAnchor constant:12]
+    ]];
+    refreshButton();
+    return YES;
+}
+static void retryAttach(unsigned remaining) {
+    if(attachButton() || remaining==0) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{retryAttach(remaining-1);});
+}
 __attribute__((constructor)) static void start(void) {
     @autoreleasepool {
-        // This library must be manually enabled only for a selected guest.
-        NSString *bundle=NSBundle.mainBundle.bundleIdentifier ?: @"";
-        NSString *lower=bundle.lowercaseString;
-        if (!bundle.length || [lower containsString:@"bloombox"] || [lower containsString:@"livecontainer"] || [lower containsString:@"mediabloom"]) return;
-        homePath=[NSHomeDirectory() copy];
-        NSString *docs=[homePath stringByAppendingPathComponent:@"Documents"];
-        NSString *marker=[docs stringByAppendingPathComponent:@"BloomInspector.enable"];
-        NSString *target=[NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
-        if (![[target stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:bundle]) return;
-        reportPath=[[docs stringByAppendingPathComponent:@"BloomInspector.jsonl"] copy];
-        BOOL d=install(object_getClass(NSDate.class),@selector(date),(IMP)hookDate,&oldDate);
-        BOOL p=install(NSFileManager.class,@selector(removeItemAtPath:error:),(IMP)hookRemovePath,&oldRemovePath);
-        BOOL u=install(NSFileManager.class,@selector(removeItemAtURL:error:),(IMP)hookRemoveURL,&oldRemoveURL);
-        BOOL s=install(NSUserDefaults.class,@selector(setObject:forKey:),(IMP)hookSet,&oldSet);
-        BOOL n=install(NSURLSession.class,@selector(dataTaskWithRequest:completionHandler:),(IMP)hookTask,&oldTask);
-        record(@"started",@{@"bundle":bundle,@"version":@"0.1.0-alpha.1",@"date":@(d),@"removePath":@(p),@"removeURL":@(u),@"preferences":@(s),@"network":@(n)});
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){retryAttach(5);}];
+            retryAttach(60);
+        });
     }
 }
