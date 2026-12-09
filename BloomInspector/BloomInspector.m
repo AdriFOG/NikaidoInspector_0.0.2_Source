@@ -10,6 +10,7 @@
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <stdbool.h>
 
 static NSString *reportPath;
 static NSString *homePath;
