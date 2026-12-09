@@ -1,0 +1,23 @@
+name: Build BloomInspector Alpha
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/bloominspector-alpha]
+    paths:
+      - 'BloomInspector/**'
+      - '.github/workflows/bloominspector-alpha.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64 diagnostic dylib
+        run: bash BloomInspector/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BloomInspector-alpha-1
+          path: BloomInspector/dist/BloomInspector.dylib
+          if-no-files-found: error
